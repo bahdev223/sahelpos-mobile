@@ -71,6 +71,7 @@ interface ProduitSync {
   prix_achat: number | string;
   unite_base: string;
   quantite_base: number | string;
+  stock_initial?: number | string;
   stock_min: number | string;
   gestion_stock: boolean | number;
   chemin_image?: string | null;
@@ -723,6 +724,21 @@ async function lireProduits(ids: string[]): Promise<ProduitSync[]> {
       'SELECT id FROM produit WHERE id_local = ?',
       produit.id_local,
     );
+    // Lors du tout premier push, la fiche courante contient déjà les ventes
+    // et entrées locales que le serveur va rejouer. Pour une fiche sans
+    // déclinaison, le premier mouvement conserve son stock d'ouverture.
+    if (local) {
+      const avecVariantes = await lirePremier<{ n: number }>(
+        'SELECT COUNT(*) AS n FROM variante_produit WHERE produit_id = ?', local.id,
+      );
+      if ((avecVariantes?.n ?? 0) === 0) {
+        const premier = await lirePremier<{ stock_avant: number }>(
+          'SELECT stock_avant FROM mouvement_stock WHERE produit_id = ? AND variante_id IS NULL AND stock_avant IS NOT NULL ORDER BY id LIMIT 1',
+          local.id,
+        );
+        produit.stock_initial = premier?.stock_avant ?? produit.quantite_base;
+      }
+    }
     produit.sous_unites = local
       ? await lireTout(
           'SELECT nom, facteur, prix, prix_gros FROM sous_unite WHERE produit_id = ?',
