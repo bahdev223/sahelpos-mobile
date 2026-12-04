@@ -6,7 +6,10 @@
  * parce qu'il touche aussi le stock et doit rester une seule transaction.
  */
 import type { LigneVente, ModePaiement, StatutVente } from '../../domain/types';
-import { dansTransaction, executer, lirePremier, lireTout, maintenant } from './base';
+import { dansTransaction, executer, genererIdLocal, lirePremier, lireTout, maintenant } from './base';
+import { exigerEcriture } from '../../services/abonnement';
+import { aLeDroit, obtenirUtilisateurParId, verifierAccesCaisse } from '../../services/auth';
+import { marquerChangement } from '../../services/synchronisation';
 
 export interface VenteResume {
   id: number;
@@ -200,91 +203,93 @@ export async function regrouperVentes(debut: string, fin: string, mensuel: boole
  * Le statut est recalcule a partir des montants, jamais passe en parametre :
  * c'est la seule facon qu'il ne mente pas sur ce qui a reellement ete paye.
  */
-export async function encaisser(venteId: number, montant: number): Promise<void> {
-  const arrondi = Math.round(montant);
-  if (arrondi <= 0) throw new Error('Le montant encaisse doit etre positif.');
+type VenteFinanciere = { id: number; id_local: string; numero: string; total: number; montant_paye: number; statut: string; utilisateur_id: number | null };
 
+async function acteurFinancier(utilisateurId: number | null | undefined, annulation: boolean) {
+  await exigerEcriture('ventes');
+  if (!utilisateurId) throw new Error('Ouvrez votre session avant cette opération.');
+  await verifierAccesCaisse(utilisateurId);
+  const acteur = await obtenirUtilisateurParId(utilisateurId);
+  if (!acteur?.actif || !aLeDroit(acteur.role, annulation ? 'annuler_vente' : 'vendre')) {
+    throw new Error('Ce profil ne peut pas réaliser cette opération.');
+  }
+  return acteur;
+}
+
+async function lireVenteFinanciere(venteId: number): Promise<VenteFinanciere> {
+  const v = await lirePremier<VenteFinanciere>(
+    'SELECT id, id_local, numero, total, montant_paye, statut, utilisateur_id FROM vente WHERE id = ?', venteId,
+  );
+  if (!v) throw new Error('Vente introuvable.');
+  if (v.statut === 'annulee') throw new Error('Cette vente est déjà annulée.');
+  return v;
+}
+
+async function journaliser(v: VenteFinanciere, acteur: string, nature: 'REGLEMENT' | 'ANNULATION',
+  montant: number, mode: string, motif: string): Promise<void> {
+  const id = genererIdLocal();
+  await executer(
+    `INSERT INTO operation_vente (id_local, vente_id, acteur_id_local, nature, montant,
+       mode_paiement, motif, montant_avant, statut_avant, date_operation)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    id, v.id, acteur, nature, montant, mode, motif, v.montant_paye, v.statut, maintenant(),
+  );
+  await marquerChangement('operation_vente', id);
+}
+
+export async function encaisser(venteId: number, montant: number,
+  utilisateurId?: number | null, mode: 'especes' | 'mobile_money' = 'especes'): Promise<void> {
+  if (!Number.isSafeInteger(montant) || montant <= 0) throw new Error('Le montant doit être un nombre entier positif de francs CFA.');
+  if (mode !== 'especes' && mode !== 'mobile_money') throw new Error('Mode de paiement invalide.');
+  const acteur = await acteurFinancier(utilisateurId, false);
   await dansTransaction(async () => {
-    const v = await lirePremier<{ total: number; montant_paye: number; statut: string }>(
-      'SELECT total, montant_paye, statut FROM vente WHERE id = ?',
-      venteId,
-    );
-    if (!v) throw new Error('Vente introuvable.');
-    if (v.statut === 'annulee') {
-      throw new Error('Cette vente est annulee : elle ne peut plus etre encaissee.');
-    }
-
-    const paye = Math.round(v.montant_paye) + arrondi;
-    const statut: StatutVente =
-      paye >= Math.round(v.total) ? 'payee' : paye > 0 ? 'partielle' : 'impayee';
-
-    await executer(
-      'UPDATE vente SET montant_paye = ?, statut = ? WHERE id = ?',
-      paye,
-      statut,
-      venteId,
-    );
+    const v = await lireVenteFinanciere(venteId);
+    if (acteur.role === 'vendeur' && v.utilisateur_id !== acteur.id) throw new Error('Cette vente appartient à un autre vendeur.');
+    const paye = Math.round(v.montant_paye) + montant;
+    if (paye > Math.round(v.total)) throw new Error('Le montant dépasse le reste dû.');
+    const statut: StatutVente = paye === Math.round(v.total) ? 'payee' : 'partielle';
+    await journaliser(v, acteur.idLocal, 'REGLEMENT', montant, mode, '');
+    await executer('UPDATE vente SET montant_paye = ?, statut = ? WHERE id = ?', paye, statut, venteId);
   });
 }
 
-/**
- * Annule une vente ET remet le stock.
- *
- * Les deux vont ensemble : annuler sans remettre le stock fait disparaitre de
- * la marchandise des comptes, remettre le stock sans annuler la fait exister
- * deux fois. D'ou la transaction unique.
- */
-export async function annulerVente(venteId: number, motif = ''): Promise<void> {
+/** Le stock et l'annulation sont enregistrés avec le journal, dans une seule transaction. */
+export async function annulerVente(venteId: number, motif = '', utilisateurId?: number | null): Promise<void> {
+  const acteur = await acteurFinancier(utilisateurId, true);
+  const raison = (motif || 'Annulation Android').slice(0, 250);
   await dansTransaction(async () => {
-    const v = await lirePremier<{ numero: string; statut: string }>(
-      'SELECT numero, statut FROM vente WHERE id = ?',
-      venteId,
-    );
-    if (!v) throw new Error('Vente introuvable.');
-    if (v.statut === 'annulee') throw new Error('Cette vente est deja annulee.');
-
+    const v = await lireVenteFinanciere(venteId);
     const lignes = await lireTout<{
-      produit_id: number;
-      quantite: number;
-      unite: string;
-      quantite_base: number;
-    }>(
-      'SELECT produit_id, quantite, unite, quantite_base FROM ligne_vente WHERE vente_id = ?',
-      venteId,
-    );
-
+      produit_id: number; variante_id: number | null; quantite: number; unite: string; quantite_base: number;
+    }>('SELECT produit_id, variante_id, quantite, unite, quantite_base FROM ligne_vente WHERE vente_id = ?', venteId);
     const date = maintenant();
     for (const l of lignes) {
       const p = await lirePremier<{ quantite_base: number; gestion_stock: number }>(
-        'SELECT quantite_base, gestion_stock FROM produit WHERE id = ?',
-        l.produit_id,
+        'SELECT quantite_base, gestion_stock FROM produit WHERE id = ?', l.produit_id,
       );
-      if (!p || !p.gestion_stock) continue;
-
-      const apres = p.quantite_base + l.quantite_base;
+      if (!p) throw new Error('Produit de la vente introuvable.');
+      if (!p.gestion_stock) continue;
+      let avant = p.quantite_base;
+      if (l.variante_id !== null) {
+        const variante = await lirePremier<{ stock_actuel: number }>(
+          'SELECT stock_actuel FROM variante_produit WHERE id = ? AND produit_id = ?', l.variante_id, l.produit_id,
+        );
+        if (!variante) throw new Error('Variante de la vente introuvable.');
+        avant = variante.stock_actuel;
+        await executer('UPDATE variante_produit SET stock_actuel = ?, date_modification = ? WHERE id = ?',
+          avant + l.quantite_base, date, l.variante_id);
+      }
+      await executer('UPDATE produit SET quantite_base = ?, date_modification = ? WHERE id = ?',
+        p.quantite_base + l.quantite_base, date, l.produit_id);
       await executer(
-        'UPDATE produit SET quantite_base = ?, date_modification = ? WHERE id = ?',
-        apres,
-        date,
-        l.produit_id,
-      );
-      await executer(
-        `INSERT INTO mouvement_stock (id_local, produit_id, nature, source_operation, quantite,
-                                      unite, quantite_base, stock_avant, stock_apres,
-                                      reference, motif, date_mouvement)
-         VALUES (lower(hex(randomblob(16))), ?, 'ENTREE', 'RETOUR', ?, ?, ?, ?, ?, ?, ?, ?)`,
-        l.produit_id,
-        l.quantite,
-        l.unite,
-        l.quantite_base,
-        p.quantite_base,
-        apres,
-        v.numero,
-        motif || 'Annulation de vente',
-        date,
+        `INSERT INTO mouvement_stock (id_local, produit_id, variante_id, nature, source_operation,
+          quantite, unite, quantite_base, stock_avant, stock_apres, reference, motif, date_mouvement)
+         VALUES (?, ?, ?, 'ENTREE', 'ANNULATION_VENTE', ?, ?, ?, ?, ?, ?, ?, ?)`,
+        genererIdLocal(), l.produit_id, l.variante_id, l.quantite, l.unite, l.quantite_base,
+        avant, avant + l.quantite_base, v.numero, raison, date,
       );
     }
-
+    await journaliser(v, acteur.idLocal, 'ANNULATION', 0, '', raison);
     await executer("UPDATE vente SET statut = 'annulee' WHERE id = ?", venteId);
   });
 }

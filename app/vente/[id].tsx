@@ -37,6 +37,7 @@ import { serviceImpression } from '../../src/services/impression/imprimante';
 import { enteteRecu, lireParametres } from '../../src/services/parametres';
 import { preparerDocumentVente } from '../../src/services/document-vente';
 import { ActionsDocument } from '../../src/ui/ActionsDocument';
+import { useSession } from '../_layout';
 
 const LIBELLE_STATUT: Record<StatutVente, string> = {
   payee: 'Payee',
@@ -69,6 +70,8 @@ export default function EcranDetailVente() {
   const { id } = useLocalSearchParams<{ id: string }>();
   const router = useRouter();
   const venteId = Number(id);
+  const { utilisateur } = useSession();
+  const [modeReglement, setModeReglement] = useState<'especes' | 'mobile_money'>('especes');
 
   const [vente, setVente] = useState<VenteResume | null>(null);
   const [lignes, setLignes] = useState<LigneVente[]>([]);
@@ -112,7 +115,7 @@ export default function EcranDetailVente() {
     }
     setEnCours(true);
     try {
-      await encaisser(vente.id, montant);
+      await encaisser(vente.id, montant, utilisateur?.id, modeReglement);
       setSaisieEncaissement('');
       await charger();
     } catch (e) {
@@ -120,7 +123,7 @@ export default function EcranDetailVente() {
     } finally {
       setEnCours(false);
     }
-  }, [vente, saisieEncaissement, charger]);
+  }, [vente, saisieEncaissement, charger, utilisateur, modeReglement]);
 
   const demanderAnnulation = useCallback(() => {
     if (!vente) return;
@@ -135,7 +138,7 @@ export default function EcranDetailVente() {
           onPress: async () => {
             setEnCours(true);
             try {
-              await annulerVente(vente.id, 'Annulee depuis le detail de la vente');
+              await annulerVente(vente.id, 'Annulee depuis le detail de la vente', utilisateur?.id);
               await charger();
             } catch (e) {
               Alert.alert(
@@ -149,7 +152,7 @@ export default function EcranDetailVente() {
         },
       ],
     );
-  }, [vente, charger]);
+  }, [vente, charger, utilisateur]);
 
   const reimprimer = useCallback(async () => {
     if (!vente) return;
@@ -271,6 +274,10 @@ export default function EcranDetailVente() {
               aide={`Reste a payer : ${formaterMontant(reste)}`}
               alignerADroite
             />
+            <View style={{ flexDirection: 'row', gap: espaces.s }}>
+              <Bouton titre={modeReglement === 'especes' ? '✓ Espèces' : 'Espèces'} onPress={() => setModeReglement('especes')} variante="secondaire" />
+              <Bouton titre={modeReglement === 'mobile_money' ? '✓ Mobile Money' : 'Mobile Money'} onPress={() => setModeReglement('mobile_money')} variante="secondaire" />
+            </View>
             <Bouton
               titre="Enregistrer le paiement"
               onPress={() => void encaisserReste()}
@@ -286,7 +293,7 @@ export default function EcranDetailVente() {
 
         <View style={styles.actions}>
           <Bouton titre="Reimprimer le recu" onPress={() => void reimprimer()} variante="secondaire" />
-          {!annulee ? (
+          {!annulee && utilisateur && utilisateur.role !== 'vendeur' ? (
             <Bouton
               titre="Annuler cette vente"
               sousTitre="Les produits retournent en stock"

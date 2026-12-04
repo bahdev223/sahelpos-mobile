@@ -13,7 +13,7 @@
  *     futur rapprochement avec le poste ne provoque pas de collision d'entiers.
  */
 
-export const SCHEMA_VERSION = 16;
+export const SCHEMA_VERSION = 17;
 
 export const MIGRATIONS: string[][] = [
   // --- version 1 -----------------------------------------------------------
@@ -515,5 +515,22 @@ export const MIGRATIONS: string[][] = [
     `ALTER TABLE sous_unite ADD COLUMN prix_gros REAL NOT NULL DEFAULT 0`,
     `CREATE INDEX IF NOT EXISTS idx_produit_marque ON produit(marque)`,
     `CREATE INDEX IF NOT EXISTS idx_produit_reference_fabricant ON produit(reference_fabricant)`,
+  ],
+  // --- version 17 : journal des opérations financières locales ----------------
+  [
+    `CREATE TABLE IF NOT EXISTS operation_vente (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id_local TEXT NOT NULL UNIQUE,
+      vente_id INTEGER NOT NULL REFERENCES vente(id),
+      acteur_id_local TEXT NOT NULL,
+      nature TEXT NOT NULL CHECK(nature IN ('REGLEMENT','ANNULATION')),
+      montant INTEGER NOT NULL CHECK(montant >= 0),
+      mode_paiement TEXT NOT NULL DEFAULT '',
+      motif TEXT NOT NULL DEFAULT '',
+      montant_avant REAL NOT NULL,
+      statut_avant TEXT NOT NULL,
+      date_operation TEXT NOT NULL
+    )`,
+    `CREATE INDEX IF NOT EXISTS idx_operation_vente_vente ON operation_vente(vente_id, id)`,
   ],
 ];

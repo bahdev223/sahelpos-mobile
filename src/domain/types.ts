@@ -21,6 +21,7 @@ export type SourceOperation =
   | 'INVENTAIRE'
   | 'INITIALISATION'
   | 'CASSE'
+  | 'ANNULATION_VENTE'
   | 'RETOUR'
   | 'CORRECTION';
 

@@ -36,7 +36,7 @@ const CLE_DERNIER_NOMBRE_PULL = 'sync.dernier_nombre_pull';
 const CLE_BOUTIQUE_MODIFIEE = 'sync.boutique_modifiee';
 const TAILLE_IMAGE_SYNC_MAX = 4 * 1024 * 1024;
 
-type TypeObjet = 'produit' | 'variante' | 'client' | 'fournisseur' | 'vente' | 'echange' | 'commande_client' | 'mouvement' | 'achat' | 'boutique' | 'utilisateur';
+type TypeObjet = 'produit' | 'variante' | 'client' | 'fournisseur' | 'vente' | 'operation_vente' | 'echange' | 'commande_client' | 'mouvement' | 'achat' | 'boutique' | 'utilisateur';
 
 const TYPE_ECRITURE_PAR_OBJET: Record<TypeObjet, TypeEcritureCommerce> = {
   produit: 'produits',
@@ -44,6 +44,7 @@ const TYPE_ECRITURE_PAR_OBJET: Record<TypeObjet, TypeEcritureCommerce> = {
   client: 'clients',
   fournisseur: 'fournisseurs',
   vente: 'ventes',
+  operation_vente: 'ventes',
   echange: 'ventes',
   commande_client: 'ventes',
   mouvement: 'mouvements',
@@ -467,6 +468,15 @@ async function executerCycleSynchronisation(): Promise<ResultatSynchronisation> 
         );
         if (sale?.vendeur_id_local !== abonnement.droit.membre.id_local) continue;
       }
+      if (item.type_objet === 'operation_vente') {
+        const op = await lirePremier<{ acteur_id_local: string; vente_id_local: string }>(
+          'SELECT o.acteur_id_local, v.id_local AS vente_id_local FROM operation_vente o JOIN vente v ON v.id = o.vente_id WHERE o.id_local = ?', item.id_local,
+        );
+        if (!op || (abonnement.droit?.membre && op.acteur_id_local !== abonnement.droit.membre.id_local)) continue;
+        // Une opération ne peut devancer la création locale de sa vente.
+        const creationEnAttente = pendingTous.some(row => row.type_objet === 'vente' && row.id_local === op.vente_id_local);
+        if (creationEnAttente && !pending.some(row => row.type_objet === 'vente' && row.id_local === op.vente_id_local)) continue;
+      }
       pending.push(item);
     }
     const bloquees = pendingTous.length - pending.length;
@@ -642,6 +652,7 @@ async function construirePayload(pending: LigneOutbox[]) {
     clients: await lireClients(ids('client')),
     fournisseurs: await lireFournisseurs(ids('fournisseur')),
     ventes: await lireVentes(ids('vente')),
+    operations_vente: await lireOperationsVente(ids('operation_vente')),
     echanges: await lireEchanges(ids('echange')),
     mouvements: await lireMouvements(ids('mouvement')),
     achats: await lireAchats(ids('achat')),
@@ -830,8 +841,11 @@ async function lireVentes(ids: string[]): Promise<VenteSync[]> {
   const ventes = await lireTout<VenteSync & { id: number }>(
     `SELECT v.id, v.id_local, v.numero, c.id_local AS client_id_local,
             u.id_local AS vendeur_id_local,
-            v.date_vente, v.total, v.montant_paye, v.mode_paiement,
-            v.statut, v.benefice_total
+            v.date_vente, v.total,
+            COALESCE((SELECT o.montant_avant FROM operation_vente o WHERE o.vente_id = v.id ORDER BY o.id LIMIT 1), v.montant_paye) AS montant_paye,
+            v.mode_paiement,
+            COALESCE((SELECT o.statut_avant FROM operation_vente o WHERE o.vente_id = v.id ORDER BY o.id LIMIT 1), v.statut) AS statut,
+            v.benefice_total
        FROM vente v
        LEFT JOIN client c ON c.id = v.client_id
        LEFT JOIN utilisateur u ON u.id = v.utilisateur_id
@@ -852,6 +866,15 @@ async function lireVentes(ids: string[]): Promise<VenteSync[]> {
     );
   }
   return ventes;
+}
+
+async function lireOperationsVente(ids: string[]) {
+  if (!ids.length) return [];
+  return lireTout<{ id_local: string; vente_id_local: string; nature: string; montant: number; mode_paiement: string; motif: string }>(
+    `SELECT o.id_local, v.id_local AS vente_id_local, o.nature, o.montant, o.mode_paiement, o.motif
+       FROM operation_vente o JOIN vente v ON v.id = o.vente_id
+      WHERE o.id_local IN (${placeholders(ids)}) ORDER BY o.id`, ...ids,
+  );
 }
 
 async function lireEchanges(ids: string[]): Promise<EchangeSync[]> {
