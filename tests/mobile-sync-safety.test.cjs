@@ -444,3 +444,55 @@ test('a newly created offline sale sends its initial amount before its separate 
     assert.equal(db.prepare('SELECT COUNT(*) AS n FROM sync_outbox').get().n, 0);
   } finally { global.fetch = precedent; db.close(); }
 });
+
+
+test('authoritative stock snapshot is not overwritten by a historical movement', async () => {
+  const { db, sync } = fixtureFinance();
+  const precedent = global.fetch;
+  global.fetch = async () => ({ ok: true, json: async () => ({
+    cursor: 'stock-cursor', stock_snapshot_authoritative: true,
+    produits: [{ id_local: 'p1', nom: 'Article', unite_base: 'Unite', quantite_base: 6,
+      prix_unitaire: 500, prix_achat: 200, gestion_stock: true, actif: true,
+      date_creation: '2026-12-04', date_modification: '2026-12-04T13:10:00Z' }],
+    mouvements: [{ id_local: 'old-mov', produit_id_local: 'p1', nature: 'SORTIE',
+      source: 'VENTE', quantite: 2, quantite_base: -2, stock_avant: 10,
+      stock_apres: 8, date_mouvement: '2026-12-04T12:00:00Z' }],
+  }) });
+  try {
+    await sync.synchroniser();
+    assert.equal(db.prepare('SELECT quantite_base FROM produit WHERE id = 1').get().quantite_base, 6);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM mouvement_stock WHERE id_local = 'old-mov'").get().n, 1);
+    await sync.synchroniser();
+    assert.equal(db.prepare('SELECT quantite_base FROM produit WHERE id = 1').get().quantite_base, 6);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM mouvement_stock WHERE id_local = 'old-mov'").get().n, 1);
+  } finally { global.fetch = precedent; db.close(); }
+});
+
+test('first product push transmits initial stock separately from the post-sale balance', async () => {
+  const { db, sync } = fixtureFinance();
+  db.exec(`
+    UPDATE ligne_vente SET variante_id = NULL;
+    DELETE FROM variante_produit;
+    INSERT INTO mouvement_stock (id_local, produit_id, nature, source_operation, quantite,
+      quantite_base, stock_avant, stock_apres, date_mouvement)
+    VALUES ('mv1', 1, 'SORTIE', 'VENTE', 2, 2, 10, 8, '2026-12-04');
+  `);
+  await sync.marquerChangement('produit', 'p1');
+  await sync.marquerChangement('vente', 'sale1');
+  const precedent = global.fetch;
+  global.fetch = async (_url, options) => {
+    if (options.method === 'POST') {
+      const body = JSON.parse(options.body);
+      assert.equal(body.produits[0].stock_initial, 10);
+      assert.equal(body.produits[0].quantite_base, 8);
+      return { ok: true, json: async () => ({ appliques: [
+        { type: 'produit', id_local: 'p1' }, { type: 'vente', id_local: 'sale1' },
+      ] }) };
+    }
+    return { ok: true, json: async () => ({ cursor: 'stock-cursor' }) };
+  };
+  try {
+    await sync.synchroniser();
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM sync_outbox').get().n, 0);
+  } finally { global.fetch = precedent; db.close(); }
+});
