@@ -326,7 +326,10 @@ function fixtureFinance() {
   const db = new DatabaseSync(':memory:');
   db.exec('PRAGMA foreign_keys = ON');
   const { MIGRATIONS } = chargerTypeScript('src/db/schema.ts');
-  for (const sql of MIGRATIONS.flat()) db.exec(sql);
+  for (const sql of MIGRATIONS.flat()) {
+    try { db.exec(sql); }
+    catch (error) { if (!/duplicate column name|already exists/i.test(error.message)) throw error; }
+  }
   // La migration 8 est volontairement réparée à l'ouverture sur Android.
   for (const sql of [
     'ALTER TABLE utilisateur ADD COLUMN id_local TEXT',
