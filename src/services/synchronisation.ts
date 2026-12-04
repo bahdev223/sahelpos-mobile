@@ -426,7 +426,16 @@ export async function lireEtatSynchronisation(): Promise<EtatSynchronisation> {
   };
 }
 
-export async function synchroniser(): Promise<ResultatSynchronisation> {
+// Un seul cycle par processus, même si l'UI et le retour réseau le déclenchent ensemble.
+let cycleActif: Promise<ResultatSynchronisation> | null = null;
+
+export function synchroniser(): Promise<ResultatSynchronisation> {
+  if (cycleActif) return cycleActif;
+  cycleActif = executerCycleSynchronisation().finally(() => { cycleActif = null; });
+  return cycleActif;
+}
+
+async function executerCycleSynchronisation(): Promise<ResultatSynchronisation> {
   const jeton = await jetonAppareil();
   if (!jeton) {
     throw new Error("Activez l'application avant de synchroniser.");
@@ -476,12 +485,16 @@ export async function synchroniser(): Promise<ResultatSynchronisation> {
         method: 'POST',
         body: JSON.stringify(await construirePayload(pending)),
       });
-      const traites = [...(push.appliques ?? []), ...(push.ignores ?? [])];
+      const attendus = new Set(pending.map(item => `${item.type_objet}:${item.id_local}`));
+      const traites = [...(push.appliques ?? []), ...(push.ignores ?? [])]
+        .filter(item => attendus.has(`${item.type}:${item.id_local}`));
       await dansTransaction(async () => {
         const confirmes = new Set(traites.map((item) => `${item.type}:${item.id_local}`));
         for (const item of traites) {
           await executer(
-            'DELETE FROM sync_outbox WHERE type_objet = ? AND id_local = ?',
+            // Une modification pendant le push remet la ligne à PENDING.
+            // L'ACK de l'ancienne version ne doit jamais effacer cette écriture.
+            "DELETE FROM sync_outbox WHERE type_objet = ? AND id_local = ? AND statut = 'SENDING'",
             item.type,
             item.id_local,
           );
@@ -494,14 +507,17 @@ export async function synchroniser(): Promise<ResultatSynchronisation> {
           await executer(
             `UPDATE sync_outbox
                 SET statut = 'FAILED', derniere_erreur = ?
-              WHERE type_objet = ? AND id_local = ?`,
+              WHERE type_objet = ? AND id_local = ? AND statut = 'SENDING'`,
             'Aucun accuse de reception du serveur.',
             item.type_objet,
             item.id_local,
           );
         }
       });
-      pousses = traites.length;
+      pousses = new Set(traites.map(item => `${item.type}:${item.id_local}`)).size;
+      if (pousses !== pending.length) {
+        throw new SynchronisationImpossible('Accusé incomplet : les opérations non confirmées restent en attente.');
+      }
       await ecrireParam(CLE_DERNIER_PUSH, maintenant());
     }
 
@@ -524,11 +540,14 @@ export async function synchroniser(): Promise<ResultatSynchronisation> {
     await ecrireParam(CLE_DERNIER_PULL, maintenant());
     await ecrireParam(CLE_DERNIER_NOMBRE_PUSH, String(pousses));
     await ecrireParam(CLE_DERNIER_NOMBRE_PULL, String(recus));
-    await ecrireParam(CLE_DERNIER_SUCCES, maintenant());
+    const restantes = await lireTout<LigneOutbox>(
+      "SELECT type_objet, id_local, statut FROM sync_outbox WHERE statut IN ('PENDING', 'FAILED', 'SENDING')",
+    );
+    if (restantes.length === 0) await ecrireParam(CLE_DERNIER_SUCCES, maintenant());
     await ecrireParam(
       CLE_DERNIERE_ERREUR,
-      bloquees > 0
-        ? `${bloquees} operation(s) restent en attente : leur fonction metier n'est pas encore modifiable sur cette version mobile.`
+      restantes.length > 0
+        ? `${restantes.length} opération(s) restent en attente${bloquees > 0 ? ' (droits ou profil)' : ''}. Synchronisation partielle.`
         : '',
     );
     return { pousses, recus, cursor };
@@ -539,7 +558,8 @@ export async function synchroniser(): Promise<ResultatSynchronisation> {
     await ecrireParam(CLE_DERNIERE_ERREUR, message).catch(() => {});
     await executer(
       `UPDATE sync_outbox
-          SET tentatives = tentatives + 1, derniere_erreur = ?, statut = 'FAILED'`,
+          SET tentatives = tentatives + 1, derniere_erreur = ?, statut = 'FAILED'
+        WHERE statut = 'SENDING'`,
       message,
     ).catch(() => {});
     throw erreur;
@@ -922,6 +942,23 @@ async function lireBoutique(): Promise<BoutiqueSync> {
 async function appliquerPull(pull: PullSync): Promise<number> {
   let recus = 0;
   await dansTransaction(async () => {
+    // Mesure conservatoire : un snapshot distant peut écraser une vente,
+    // un inventaire ou une fiche locale encore non confirmés. Ne pas avancer
+    // le curseur sur une page métier différée ; elle sera rejouée.
+    const contientDonneesMetier = Boolean(
+      pull.boutique || pull.produits?.length || pull.variantes?.length ||
+      pull.clients?.length || pull.fournisseurs?.length || pull.utilisateurs?.length ||
+      pull.ventes?.length || pull.mouvements?.length || pull.achats?.length ||
+      pull.commandes_clients?.length || pull.dimensions_variantes?.length
+    );
+    if (contientDonneesMetier) {
+      const enAttente = await lireTout<LigneOutbox>(
+        "SELECT type_objet, id_local, statut FROM sync_outbox WHERE statut IN ('PENDING', 'FAILED', 'SENDING')",
+      );
+      if (enAttente.length) {
+        throw new SynchronisationImpossible('Réception différée : des écritures locales non confirmées doivent être conservées.');
+      }
+    }
     for (const produit of pull.produits ?? []) {
       await appliquerProduit(produit);
       recus++;
@@ -1105,10 +1142,9 @@ async function appliquerVariante(v: VarianteSync): Promise<void> {
     'SELECT id FROM produit WHERE id_local = ?',
     v.produit_id_local,
   );
-  // Le serveur ordonne produits avant variantes lors d'un bootstrap. Si une
-  // variante arrive seule avant son modele (ancien curseur), on la rejouera
-  // au prochain bootstrap complet au lieu de creer une ligne orpheline.
-  if (!produit) return;
+  if (!produit) {
+    throw new SynchronisationImpossible(`La variante ${v.id_local} dépend du produit absent ${v.produit_id_local}.`);
+  }
 
   await executer(
     `INSERT INTO variante_produit
@@ -1295,6 +1331,9 @@ async function appliquerVente(v: VenteSync): Promise<void> {
           l.variante_id_local,
         )
       : null;
+    if (l.variante_id_local && !variante) {
+      throw new SynchronisationImpossible(`La vente ${v.numero} dépend de la variante absente ${l.variante_id_local}.`);
+    }
     await executer(
       `INSERT INTO ligne_vente (vente_id, produit_id, variante_id, ligne_serveur_id, libelle, unite, facteur,
                                 quantite, quantite_base, prix_unitaire,
