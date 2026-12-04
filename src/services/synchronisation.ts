@@ -307,6 +307,7 @@ interface DimensionVarianteRefSync {
 
 interface PullSync {
   cursor: string;
+  stock_snapshot_authoritative?: boolean;
   has_more?: boolean;
   produits: ProduitSync[];
   variantes?: VarianteSync[];
@@ -1007,7 +1008,7 @@ async function appliquerPull(pull: PullSync): Promise<number> {
       recus++;
     }
     for (const mouvement of pull.mouvements ?? []) {
-      await appliquerMouvement(mouvement);
+      await appliquerMouvement(mouvement, pull.stock_snapshot_authoritative === true);
       recus++;
     }
     for (const achat of pull.achats ?? []) {
@@ -1379,7 +1380,7 @@ async function appliquerVente(v: VenteSync): Promise<void> {
   }
 }
 
-async function appliquerMouvement(m: MouvementSync): Promise<void> {
+async function appliquerMouvement(m: MouvementSync, snapshotAutoritaire = false): Promise<void> {
   const existe = await lirePremier<{ id: number }>(
     'SELECT id FROM mouvement_stock WHERE id_local = ?',
     m.id_local,
@@ -1442,6 +1443,9 @@ async function appliquerMouvement(m: MouvementSync): Promise<void> {
     m.date_mouvement,
   );
 
+  // Le serveur récent livre les fiches de stock avec les mouvements. Un
+  // mouvement historique ne doit jamais réécrire le solde courant de la fiche.
+  if (snapshotAutoritaire) return;
   const stockApres = nombreOptionnel(m.stock_apres);
   if (stockApres !== null) {
     if (variante) {
@@ -1555,6 +1559,9 @@ async function appliquerCommandeClient(c: CommandeClientSync): Promise<void> {
           produit.id,
         )
       : null;
+    if (ligne.variante_id_local && !variante) {
+      throw new SynchronisationImpossible(`La commande ${c.numero} dépend d'une variante absente.`);
+    }
     await executer(
       `INSERT INTO ligne_commande_client
        (commande_id, serveur_id, produit_id, variante_id, libelle,
@@ -1574,13 +1581,7 @@ async function appliquerCommandeClient(c: CommandeClientSync): Promise<void> {
     );
   }
 
-  // Le serveur vient de confirmer cet état : l'outbox locale ne doit plus
-  // rejouer l'opération déjà appliquée.
-  await executer(
-    'DELETE FROM sync_outbox WHERE type_objet = ? AND id_local = ?',
-    'commande_client',
-    c.id_local,
-  );
+  // Seul l'ACK explicite du push supprime une écriture de l'outbox.
 }
 
 async function appliquerAchat(a: AchatSync): Promise<void> {
