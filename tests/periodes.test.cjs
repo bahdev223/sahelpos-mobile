@@ -93,6 +93,10 @@ function fixture() {
   }
   inserer.run(451, 'V-451', new Date(2026, 0, 1, 12).toISOString(), 1, 'partielle');
   const repo = charger('src/db/repositories/vente.ts', {
+    // These read-only scenarios must never invoke financial write services.
+    '../../services/abonnement': { exigerEcriture: async () => { throw new Error('unexpected write'); } },
+    '../../services/auth': {},
+    '../../services/synchronisation': { marquerChangement: async () => { throw new Error('unexpected write'); } },
     './base': {
       lireTout: async (sql, ...params) => db.prepare(sql).all(...params),
       lirePremier: async (sql, ...params) => db.prepare(sql).get(...params),
