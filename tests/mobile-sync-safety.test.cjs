@@ -223,3 +223,88 @@ test('membership changes and licence-refresh role promotion pull hidden history 
     assert.equal(mutations.some(({ sql }) => /DELETE FROM (sync_outbox|vente|utilisateur|produit)/i.test(sql)), false);
   } finally { global.fetch = previous; }
 });
+
+
+test('concurrent sync requests share one network cycle', async () => {
+  const { synchroniser } = chargerSynchronisation({ jeton: 'device' });
+  const precedent = global.fetch;
+  let calls = 0;
+  global.fetch = async () => {
+    calls++;
+    return { ok: true, json: async () => ({ cursor: 'cursor-1' }) };
+  };
+  try {
+    const a = synchroniser(), b = synchroniser();
+    assert.equal(a, b);
+    await Promise.all([a, b]);
+    assert.equal(calls, 1);
+  } finally { global.fetch = precedent; }
+});
+
+test('a missing variant parent cannot silently advance the cursor', async () => {
+  const { synchroniser, parametres } = chargerSynchronisation({ jeton: 'device' });
+  const precedent = global.fetch;
+  global.fetch = async () => ({ ok: true, json: async () => ({
+    cursor: 'cursor-1', variantes: [{ id_local: 'v1', produit_id_local: 'absent' }],
+  }) });
+  try {
+    await assert.rejects(() => synchroniser(), /absent/);
+    assert.equal(parametres.get('sync.cursor'), undefined);
+  } finally { global.fetch = precedent; }
+});
+
+test('an unconfirmed local sale defers a business pull without changing its cursor', async () => {
+  const { synchroniser, mutations, parametres } = chargerSynchronisation({
+    jeton: 'device',
+    abonnement: { droit: { peutEcrire: true, commerce: { ecritures_autorisees: ['clients'] } } },
+    base: { lireTout: async () => [{ type_objet: 'vente', id_local: 'v1', statut: 'PENDING' }] },
+  });
+  const precedent = global.fetch;
+  global.fetch = async () => ({ ok: true, json: async () => ({
+    cursor: 'cursor-1', produits: [{ id_local: 'p1', quantite_base: 100 }],
+  }) });
+  try {
+    await assert.rejects(() => synchroniser(), /différée/);
+    assert.equal(parametres.get('sync.cursor'), undefined);
+    assert.equal(mutations.some(({ sql }) => sql.includes('INSERT INTO produit')), false);
+    assert.equal(mutations.some(({ sql }) => /DELETE FROM sync_outbox/.test(sql)), false);
+  } finally { global.fetch = precedent; }
+});
+
+test('an ACK for an older snapshot cannot delete a new pending write', async () => {
+  const db = new DatabaseSync(':memory:');
+  db.exec(`
+    CREATE TABLE parametre (cle TEXT PRIMARY KEY, valeur TEXT, date_modification TEXT);
+    CREATE TABLE sync_outbox (id INTEGER PRIMARY KEY, type_objet TEXT, id_local TEXT,
+      statut TEXT, date_creation TEXT, derniere_erreur TEXT, tentatives INTEGER);
+    INSERT INTO sync_outbox VALUES (1, 'boutique', 'configuration', 'PENDING', '2026-09-30', NULL, 0);
+  `);
+  // The boutique payload uses parameter reads; the real SQLite outbox tests
+  // the conditional DELETE, while the network is controlled.
+  const { synchroniser } = chargerSynchronisation({
+    jeton: 'device',
+    base: {
+      lirePremier: async (sql, ...args) => db.prepare(sql).get(...args),
+      lireTout: async (sql, ...args) => db.prepare(sql).all(...args),
+      executer: async (sql, ...args) => db.prepare(sql).run(...args),
+      dansTransaction: async (operation) => {
+        db.exec('BEGIN');
+        try { const result = await operation(); db.exec('COMMIT'); return result; }
+        catch (error) { db.exec('ROLLBACK'); throw error; }
+      },
+    },
+  });
+  const precedent = global.fetch;
+  global.fetch = async (url, options) => {
+    if (options.method === 'POST') {
+      db.exec("UPDATE sync_outbox SET statut = 'PENDING' WHERE id = 1");
+      return { ok: true, json: async () => ({ appliques: [{ type: 'boutique', id_local: 'configuration' }] }) };
+    }
+    return { ok: true, json: async () => ({ cursor: 'cursor-1' }) };
+  };
+  try {
+    await synchroniser();
+    assert.equal(db.prepare('SELECT statut FROM sync_outbox WHERE id = 1').get().statut, 'PENDING');
+    assert.equal(db.prepare("SELECT valeur FROM parametre WHERE cle = 'sync.dernier_succes'").get(), undefined);
+  } finally { global.fetch = precedent; db.close(); }
+});
