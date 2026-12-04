@@ -56,7 +56,7 @@ function chargerSynchronisation(options = {}) {
   moduleCharge._compile(ts.transpileModule(readFileSync(chemin, 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   }).outputText, chemin);
-  return { bootstrapInitial: moduleCharge.exports.bootstrapInitial, synchroniser: moduleCharge.exports.synchroniser, parametres, mutations };
+  return { bootstrapInitial: moduleCharge.exports.bootstrapInitial, synchroniser: moduleCharge.exports.synchroniser, marquerChangement: moduleCharge.exports.marquerChangement, parametres, mutations };
 }
 
 test('a linked phone never clears local data to switch to another shop', async () => {
@@ -306,5 +306,138 @@ test('an ACK for an older snapshot cannot delete a new pending write', async () 
     await synchroniser();
     assert.equal(db.prepare('SELECT statut FROM sync_outbox WHERE id = 1').get().statut, 'PENDING');
     assert.equal(db.prepare("SELECT valeur FROM parametre WHERE cle = 'sync.dernier_succes'").get(), undefined);
+  } finally { global.fetch = precedent; db.close(); }
+});
+
+
+// Utilise les migrations réelles et une base SQLite en mémoire : aucun compte réel.
+function chargerTypeScript(cheminRelatif, imports = {}) {
+  const chemin = resolve(__dirname, '..', cheminRelatif);
+  const m = new Module(chemin, module);
+  m.paths = Module._nodeModulePaths(resolve(__dirname, '..'));
+  m.require = nom => nom in imports ? imports[nom] : require(nom);
+  m._compile(ts.transpileModule(readFileSync(chemin, 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText, chemin);
+  return m.exports;
+}
+
+function fixtureFinance() {
+  const db = new DatabaseSync(':memory:');
+  db.exec('PRAGMA foreign_keys = ON');
+  const { MIGRATIONS } = chargerTypeScript('src/db/schema.ts');
+  for (const sql of MIGRATIONS.flat()) db.exec(sql);
+  // La migration 8 est volontairement réparée à l'ouverture sur Android.
+  for (const sql of [
+    'ALTER TABLE utilisateur ADD COLUMN id_local TEXT',
+    'ALTER TABLE utilisateur ADD COLUMN date_modification TEXT',
+    'ALTER TABLE utilisateur ADD COLUMN caisse_ouvre_a TEXT',
+    'ALTER TABLE utilisateur ADD COLUMN caisse_ferme_a TEXT',
+  ]) db.exec(sql);
+  db.exec(`
+    INSERT INTO utilisateur (id, id_local, login, code_pin, role, date_creation) VALUES (1, 'member-a', 'test', 'pin', 'admin', '2026-12-04');
+    INSERT INTO client (id, id_local, nom, date_creation) VALUES (1, 'c1', 'Client test', '2026-12-04');
+    INSERT INTO produit (id, id_local, nom, quantite_base, date_creation) VALUES (1, 'p1', 'Article', 8, '2026-12-04');
+    INSERT INTO variante_produit (id, id_local, produit_id, sku, stock_actuel) VALUES (1, 'var1', 1, 'M', 8);
+    INSERT INTO vente (id, id_local, numero, utilisateur_id, client_id, date_vente, total, montant_paye, statut)
+      VALUES (1, 'sale1', 'V-1', 1, 1, '2026-12-04', 1000, 100, 'partielle');
+    INSERT INTO ligne_vente (vente_id, produit_id, variante_id, libelle, unite, quantite, quantite_base, prix_unitaire, total)
+      VALUES (1, 1, 1, 'Article M', 'Unite', 2, 2, 500, 1000);
+  `);
+  let id = 0;
+  const base = {
+    lirePremier: async (sql, ...args) => db.prepare(sql).get(...args),
+    lireTout: async (sql, ...args) => db.prepare(sql).all(...args),
+    executer: async (sql, ...args) => db.prepare(sql).run(...args),
+    maintenant: () => '2026-12-04T13:00:00Z',
+    genererIdLocal: () => 'op' + (++id),
+    dansTransaction: async (op) => {
+      db.exec('BEGIN');
+      try { const result = await op(); db.exec('COMMIT'); return result; }
+      catch (error) { db.exec('ROLLBACK'); throw error; }
+    },
+  };
+  const acteur = { id: 1, idLocal: 'member-a', actif: true, role: 'admin' };
+  const sync = chargerSynchronisation({ jeton: 'device', base });
+  const ventes = chargerTypeScript('src/db/repositories/vente.ts', {
+    './base': base,
+    '../../services/abonnement': { exigerEcriture: async () => {} },
+    '../../services/auth': {
+      verifierAccesCaisse: async () => {},
+      obtenirUtilisateurParId: async () => acteur,
+      aLeDroit: (role, droit) => role === 'admin' || (role === 'vendeur' && droit === 'vendre'),
+    },
+    '../../services/synchronisation': { marquerChangement: sync.marquerChangement },
+  });
+  return { db, base, acteur, sync, ventes };
+}
+
+test('credit payment is journalled atomically, rejects overpayment and keeps a stable operation id after ACK loss', async () => {
+  const { db, ventes, sync } = fixtureFinance();
+  const precedent = global.fetch;
+  const payloads = [];
+  try {
+    await ventes.encaisser(1, 300, 1, 'mobile_money');
+    await assert.rejects(() => ventes.encaisser(1, 601, 1), /reste dû/);
+    await assert.rejects(() => ventes.encaisser(1, Infinity, 1), /entier/);
+    assert.equal(db.prepare('SELECT montant_paye FROM vente').get().montant_paye, 400);
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM operation_vente').get().n, 1);
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM sync_outbox').get().n, 1);
+    global.fetch = async (_url, options) => {
+      if (options.method === 'POST') {
+        const body = JSON.parse(options.body);
+        payloads.push(body.operations_vente);
+        if (payloads.length === 1) throw new Error('Connexion perdue après commit distant');
+        return { ok: true, json: async () => ({ appliques: body.operations_vente.map(o => ({ type: 'operation_vente', id_local: o.id_local })) }) };
+      }
+      return { ok: true, json: async () => ({ cursor: 'cursor-1' }) };
+    };
+    await assert.rejects(() => sync.synchroniser(), /Connexion perdue/);
+    await sync.synchroniser();
+    assert.deepEqual(payloads[0], payloads[1]);
+    assert.equal(payloads[0][0].montant, 300);
+    assert.equal(payloads[0][0].mode_paiement, 'mobile_money');
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM sync_outbox').get().n, 0);
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM operation_vente').get().n, 1);
+  } finally { global.fetch = precedent; db.close(); }
+});
+
+test('cancellation restores variant and parent once, keeps journal, denies sellers', async () => {
+  const { db, acteur, ventes } = fixtureFinance();
+  try {
+    acteur.role = 'vendeur';
+    await assert.rejects(() => ventes.annulerVente(1, 'test', 1), /profil/);
+    acteur.role = 'admin';
+    await ventes.annulerVente(1, 'test', 1);
+    await assert.rejects(() => ventes.annulerVente(1, 'test', 1), /annulée/);
+    assert.equal(db.prepare('SELECT stock_actuel FROM variante_produit').get().stock_actuel, 10);
+    assert.equal(db.prepare('SELECT quantite_base FROM produit').get().quantite_base, 10);
+    assert.equal(db.prepare('SELECT statut FROM vente').get().statut, 'annulee');
+    assert.equal(db.prepare('SELECT nature FROM operation_vente').get().nature, 'ANNULATION');
+    assert.equal(db.prepare('SELECT source_operation FROM mouvement_stock').get().source_operation, 'ANNULATION_VENTE');
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM sync_outbox').get().n, 1);
+  } finally { db.close(); }
+});
+
+test('a newly created offline sale sends its initial amount before its separate later payment', async () => {
+  const { db, ventes, sync } = fixtureFinance();
+  const precedent = global.fetch;
+  try {
+    await sync.marquerChangement('vente', 'sale1');
+    await ventes.encaisser(1, 300, 1);
+    global.fetch = async (_url, options) => {
+      if (options.method === 'POST') {
+        const body = JSON.parse(options.body);
+        assert.equal(body.ventes[0].montant_paye, 100);
+        assert.equal(body.operations_vente[0].montant, 300);
+        return { ok: true, json: async () => ({ appliques: [
+          { type: 'vente', id_local: 'sale1' },
+          { type: 'operation_vente', id_local: body.operations_vente[0].id_local },
+        ] }) };
+      }
+      return { ok: true, json: async () => ({ cursor: 'cursor-1' }) };
+    };
+    await sync.synchroniser();
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM sync_outbox').get().n, 0);
   } finally { global.fetch = precedent; db.close(); }
 });
