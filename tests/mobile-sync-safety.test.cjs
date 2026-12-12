@@ -375,6 +375,53 @@ function fixtureFinance() {
   return { db, base, acteur, sync, ventes };
 }
 
+for (const [nom, table, page] of [
+  ['sale client', 'vente', { ventes: [{ id_local: 'remote-sale', numero: 'REMOTE', client_id_local: 'missing', lignes: [] }] }],
+  ['sale seller', 'vente', { ventes: [{ id_local: 'remote-sale', numero: 'REMOTE', vendeur_id_local: 'missing', lignes: [] }] }],
+  ['purchase supplier', 'achat', { achats: [{ id_local: 'remote-purchase', numero: 'REMOTE', fournisseur_id_local: 'missing', lignes: [] }] }],
+  ['order client', 'commande_client', { commandes_clients: [{ id_local: 'remote-order', numero: 'REMOTE', client_id_local: 'missing', lignes: [] }] }],
+]) {
+  test(`missing ${nom} defers the page without losing the relation or advancing the cursor`, async () => {
+    const { db, sync } = fixtureFinance();
+    const previous = global.fetch;
+    const before = db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get().n;
+    const completePage = Object.fromEntries(Object.entries(page).map(([key, rows]) => [key, rows.map(row => ({
+      date_vente: '2026-12-12', date_achat: '2026-12-12', date_creation: '2026-12-12',
+      statut: 'partielle', mode_paiement: 'especes', total: 1000, montant_paye: 100, benefice_total: 0,
+      ...row,
+    }))]));
+    global.fetch = async () => ({ ok: true, json: async () => ({ cursor: 'must-not-advance', ...completePage }) });
+    try {
+      await assert.rejects(() => sync.synchroniser(), /absent|manquant/i);
+      assert.equal(db.prepare("SELECT valeur FROM parametre WHERE cle = 'sync.cursor'").get(), undefined);
+      assert.equal(db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get().n, before);
+    } finally { global.fetch = previous; db.close(); }
+  });
+}
+
+test('a pulled sale cannot attach a variant belonging to another product', async () => {
+  const { db, sync } = fixtureFinance();
+  db.exec(`
+    INSERT INTO produit (id, id_local, nom, date_creation) VALUES (2, 'p2', 'Other product', '2026-12-12');
+    INSERT INTO variante_produit (id_local, produit_id, sku) VALUES ('foreign-variant', 2, 'OTHER');
+  `);
+  const previous = global.fetch;
+  global.fetch = async () => ({ ok: true, json: async () => ({
+    cursor: 'must-not-advance', ventes: [{ id_local: 'sale1', numero: 'V-1',
+      date_vente: '2026-12-12', total: 1000, montant_paye: 100, mode_paiement: 'especes',
+      statut: 'partielle', benefice_total: 0,
+      lignes: [{ produit_id_local: 'p1', variante_id_local: 'foreign-variant',
+        libelle: 'Article', unite: 'Unite', facteur: 1, quantite: 2, quantite_base: 2,
+        prix_unitaire: 500, cout_unitaire: 0, total: 1000, benefice_total: 1000 }],
+    }],
+  }) });
+  try {
+    await assert.rejects(() => sync.synchroniser(), /variante.*absente/i);
+    assert.equal(db.prepare('SELECT variante_id FROM ligne_vente WHERE vente_id = 1').get().variante_id, 1);
+    assert.equal(db.prepare("SELECT valeur FROM parametre WHERE cle = 'sync.cursor'").get(), undefined);
+  } finally { global.fetch = previous; db.close(); }
+});
+
 test('credit payment is journalled atomically, rejects overpayment and keeps a stable operation id after ACK loss', async () => {
   const { db, ventes, sync } = fixtureFinance();
   const precedent = global.fetch;
@@ -495,4 +542,81 @@ test('first product push transmits initial stock separately from the post-sale b
     await sync.synchroniser();
     assert.equal(db.prepare('SELECT COUNT(*) AS n FROM sync_outbox').get().n, 0);
   } finally { global.fetch = precedent; db.close(); }
+});
+
+test('pull traverses 501 clients and persists the final cursor without skipping a page', async () => {
+  const { db, sync } = fixtureFinance();
+  const previous = global.fetch;
+  const cursors = [];
+  global.fetch = async url => {
+    const cursor = new URL(url).searchParams.get('cursor');
+    cursors.push(cursor);
+    const start = cursor === 'page-1' ? 500 : 0;
+    return { ok: true, json: async () => ({
+      cursor: start ? 'page-2' : 'page-1', has_more: !start,
+      clients: Array.from({ length: start ? 1 : 500 }, (_, i) => ({
+        id_local: `remote-client-${start + i}`, nom: `Test ${start + i}`,
+      })),
+    }) };
+  };
+  try {
+    const result = await sync.synchroniser();
+    assert.deepEqual(cursors, [null, 'page-1']);
+    assert.equal(result.recus, 501);
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM client').get().n, 502);
+    assert.equal(db.prepare("SELECT valeur FROM parametre WHERE cle = 'sync.cursor'").get().valeur, 'page-2');
+  } finally { global.fetch = previous; db.close(); }
+});
+
+test('a failed pull rolls back its earlier clients and keeps the old cursor', async () => {
+  const { db, sync } = fixtureFinance();
+  const previous = global.fetch;
+  global.fetch = async () => ({ ok: true, json: async () => ({
+    cursor: 'rejected-page', clients: [{ id_local: 'rolled-back-client', nom: 'Test' }],
+    ventes: [{ id_local: 'remote-sale', numero: 'REMOTE',
+      lignes: [{ produit_id_local: 'missing-product' }] }],
+  }) });
+  try {
+    await assert.rejects(() => sync.synchroniser(), /produit absent/);
+    assert.equal(db.prepare("SELECT id FROM client WHERE id_local = 'rolled-back-client'").get(), undefined);
+    assert.equal(db.prepare("SELECT valeur FROM parametre WHERE cle = 'sync.cursor'").get(), undefined);
+  } finally { global.fetch = previous; db.close(); }
+});
+
+test('incomplete ACK keeps the outbox and a later retry confirms the same operation', async () => {
+  const { db, sync } = fixtureFinance();
+  const previous = global.fetch;
+  await sync.marquerChangement('boutique', 'configuration');
+  let attempts = 0;
+  global.fetch = async (_url, options) => ({ ok: true, json: async () => options.method === 'POST'
+    ? { appliques: ++attempts === 1 ? [] : [{ type: 'boutique', id_local: 'configuration' }] }
+    : { cursor: 'confirmed' } });
+  try {
+    await assert.rejects(() => sync.synchroniser(), /incomplet/);
+    assert.equal(db.prepare('SELECT statut FROM sync_outbox').get().statut, 'FAILED');
+    await sync.synchroniser();
+    assert.equal(attempts, 2);
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM sync_outbox').get().n, 0);
+  } finally { global.fetch = previous; db.close(); }
+});
+
+test('a crash-left SENDING entry is replayed and confirmed after restart', async () => {
+  const { db, sync } = fixtureFinance();
+  const previous = global.fetch;
+  await sync.marquerChangement('boutique', 'configuration');
+  db.exec("UPDATE sync_outbox SET statut = 'SENDING'");
+  let pushes = 0;
+  global.fetch = async (_url, options) => {
+    if (options.method === 'POST') {
+      pushes++;
+      assert.ok(JSON.parse(options.body).boutique);
+      return { ok: true, json: async () => ({ appliques: [{ type: 'boutique', id_local: 'configuration' }] }) };
+    }
+    return { ok: true, json: async () => ({ cursor: 'recovered' }) };
+  };
+  try {
+    await sync.synchroniser();
+    assert.equal(pushes, 1);
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM sync_outbox').get().n, 0);
+  } finally { global.fetch = previous; db.close(); }
 });

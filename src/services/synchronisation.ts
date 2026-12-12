@@ -1333,6 +1333,12 @@ async function appliquerVente(v: VenteSync): Promise<void> {
   const vendeur = v.vendeur_id_local
     ? await lirePremier<{ id: number }>('SELECT id FROM utilisateur WHERE id_local = ?', v.vendeur_id_local)
     : null;
+  if (v.client_id_local && !client) {
+    throw new SynchronisationImpossible(`La vente ${v.numero} depend du client absent ${v.client_id_local}.`);
+  }
+  if (v.vendeur_id_local && !vendeur) {
+    throw new SynchronisationImpossible(`La vente ${v.numero} depend du vendeur absent ${v.vendeur_id_local}.`);
+  }
   const produits = new Map<string, number>();
   for (const ligne of v.lignes ?? []) {
     if (produits.has(ligne.produit_id_local)) continue;
@@ -1367,8 +1373,9 @@ async function appliquerVente(v: VenteSync): Promise<void> {
   for (const l of v.lignes ?? []) {
     const variante = l.variante_id_local
       ? await lirePremier<{ id: number }>(
-          'SELECT id FROM variante_produit WHERE id_local = ?',
+          'SELECT id FROM variante_produit WHERE id_local = ? AND produit_id = ?',
           l.variante_id_local,
+          produits.get(l.produit_id_local),
         )
       : null;
     if (l.variante_id_local && !variante) {
@@ -1505,6 +1512,10 @@ async function appliquerCommandeClient(c: CommandeClientSync): Promise<void> {
       )
     : null;
 
+  if (c.client_id_local && !client) {
+    throw new SynchronisationImpossible(`La commande ${c.numero} depend du client absent ${c.client_id_local}.`);
+  }
+
   const existante = await lirePremier<{ id: number }>(
     'SELECT id FROM commande_client WHERE id_local = ? OR (serveur_id IS NOT NULL AND serveur_id = ?)',
     c.id_local,
@@ -1612,6 +1623,9 @@ async function appliquerAchat(a: AchatSync): Promise<void> {
   const fournisseur = a.fournisseur_id_local
     ? await lirePremier<{ id: number }>('SELECT id FROM fournisseur WHERE id_local = ?', a.fournisseur_id_local)
     : null;
+  if (a.fournisseur_id_local && !fournisseur) {
+    throw new SynchronisationImpossible(`L'achat ${a.numero} depend du fournisseur absent ${a.fournisseur_id_local}.`);
+  }
   const achatId = existant?.id ?? (await executer(
     `INSERT INTO achat (id_local, numero, fournisseur_id, reference, date_achat, total,
                         montant_paye, statut, date_reception, motif, date_modification)
