@@ -125,12 +125,12 @@ async function migrer(db: SQLite.SQLiteDatabase): Promise<void> {
       for (const sql of etapes) {
         await executerEtapeMigration(db, sql);
       }
+      // Le point de reprise appartient a la meme transaction que le schema.
+      // Une interruption ne doit pas rejouer les migrations deja validees.
+      await db.execAsync(`PRAGMA user_version = ${v + 1};`);
     });
   }
 
-  // PRAGMA n'accepte pas de parametre lie : la valeur vient d'une constante
-  // du code, jamais d'une saisie utilisateur.
-  await db.execAsync(`PRAGMA user_version = ${SCHEMA_VERSION};`);
   await reparerSchemaCritique(db);
 }
 
