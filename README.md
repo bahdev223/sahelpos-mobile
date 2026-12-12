@@ -151,3 +151,7 @@ Cette mise à jour concerne la documentation ; elle ne certifie pas le déploiem
 ## Recette de stabilisation — 4 décembre 2026
 
 [Corrections, preuves de tests et limites de livraison](docs/mobile/recette-sync-2026-12-04.md). Cette branche ne constitue pas une APK distribuée ni une validation de production.
+
+## Mission prioritaire — Android, 12 décembre 2026
+
+Branche de stabilisation : `release/android-stabilisation-20261212`. Lire l'[ordre de mission agent](docs/mobile/ORDRE_AGENT_ANDROID_2026-12-12.md), le [programme de stabilisation](docs/mobile/MISSION_ANDROID_2026-12-12.md) et la [matrice de recette](docs/mobile/MATRICE_ANDROID_2026-12-12.md). Il s'agit d'un programme de travail, pas d'une release certifiée. Aucun build ni test appareil n'est annoncé par cette documentation.

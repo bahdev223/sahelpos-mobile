@@ -1,0 +1,9 @@
+# Ordre de mission à exécuter par l'agent Android
+
+Travaille sur `bahdev223/sahelpos-mobile`, branche `release/android-stabilisation-20261212`. Lis intégralement [MISSION_ANDROID_2026-12-12.md](MISSION_ANDROID_2026-12-12.md) et [MATRICE_ANDROID_2026-12-12.md](MATRICE_ANDROID_2026-12-12.md), puis AGENTS.md et les guides existants. Aujourd'hui, priorité exclusive à la stabilisation Android.
+
+Tu disposes déjà d'un environnement permettant d'exécuter Android et d'obtenir des captures. Identifie et réutilise cet environnement (ADB, émulateur ou appareil distant), sans lancer d'émulateur sur le PC modeste ni les VPS. Commence par vérifier la branche, les dépendances, tous les tests et TypeScript. Ensuite parcours réellement les écrans, observe captures/logs, reproduis chaque anomalie, corrige-la, ajoute une régression et reteste. Priorité P0 : identité, PIN/licence, migrations, ventes/stock/crédit, synchronisation et absence de perte. Puis P1 : parcours métier et interface, tous profils supportés, performance et matériel.
+
+Ne te limite pas à proposer un plan. Continue les corrections de manière autonome sur la branche jusqu'aux gates de recette ou à un blocage réel documenté. Ne supprime aucune donnée, ne simule aucun test comme réussi, ne déclenche pas GitHub Actions. Pas de build natif avant stabilisation source ; ensuite utilise ton environnement autorisé pour la recette Android et, après les gates, l'APK release signée, avec versionCode cohérent, SHA256, preuve de mise à jour sans perte et rapport complet. Pas de fusion master ni de publication sans autorisation de Bah. Préserve offline-first et les contrats Web, les règles métier, le package et la signature. Ne copie pas le Desktop.
+
+Commence maintenant par les commandes de la phase 1 ; livre les résultats concrets et les commits, puis avance dans la matrice. Si un appareil ou une clé manque, indique exactement le blocage et continue les travaux indépendants. 
