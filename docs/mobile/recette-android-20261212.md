@@ -1,5 +1,9 @@
 # Recette Android du 12 decembre 2026
 
+Mise a jour : une [APK de recette a ete compilee le 15 decembre](build-android-20261215.md)
+sur demande explicite de Bah. Les resultats ci-dessous decrivent le lot du 12 ;
+les gates fonctionnels et le statut non livrable commercialement restent ouverts.
+
 ## Etat de livraison
 
 NON LIVRABLE. Gate A incomplet (conflits outbox et contrat de recette), Gate B
